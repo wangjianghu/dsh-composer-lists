@@ -4,6 +4,22 @@
 
 **中文** · DSH 聊天输入框的列表编排插件。输入框工具行保留 ✨（AI 优化提示词，可在设置中隐藏）和 ⚙（设置）两个小图标，其余全部走快捷键。
 
+## 界面 / Screenshots
+
+**AI 优化提示词**：点 ✨，当前默认模型把草稿改写成「任务目标 + 有序步骤 + 约束」的结构化列表，可一键撤销。
+**AI prompt polish**: tap ✨ and the host's default model rewrites the draft into structured lists — undoable in one click.
+
+<img src="https://raw.githubusercontent.com/wangjianghu/dsh-composer-lists/main/screenshots/demo-ai-polish.gif" alt="AI prompt polish turns a one-line draft into structured lists" width="100%">
+
+**自动续号与层级**：Shift+Enter 续号，Tab 把一项降一级，标记随层级切换。
+**Auto numbering and levels**: Shift+Enter continues the list; Tab demotes an item and its marker follows the level.
+
+<img src="https://raw.githubusercontent.com/wangjianghu/dsh-composer-lists/main/screenshots/demo-list-levels.gif" alt="Auto numbering and Tab demotion in the composer" width="100%">
+
+| ⚙ 设置 / Settings | 快捷键页签 / Shortcuts tab |
+|---|---|
+| <img src="https://raw.githubusercontent.com/wangjianghu/dsh-composer-lists/main/screenshots/settings-popover.png" alt="Settings popover" width="260"> | <img src="https://raw.githubusercontent.com/wangjianghu/dsh-composer-lists/main/screenshots/shortcuts-tab.png" alt="Shortcuts tab" width="260"> |
+
 ## What it does (English summary)
 
 | Gesture | Behaviour |
@@ -52,7 +68,7 @@ It only ever drives its own DSH composer — never another editor on the page. T
 | 五级 | `α. β. γ.` | `○` |
 | 六级 | `1. 2. 3.` | `▪` |
 
-每层有序样式可选：阿拉伯 `1.`、字母 `a.`、希腊 `α.`、括号 `(1)`、圆圈 `①`；无序符号可选 `- * + • ○ ▪ –`；缩进宽度 2/4/8 空格；另有「有序编号自动重排」和「显示提示词优化按钮」开关。设置存浏览器 localStorage（键 `dsh.composerLists.settings`），即时生效。
+每层有序样式可选：阿拉伯 `1.`、字母 `a.`、希腊 `α.`、括号 `(1)`、圆圈 `①`；无序符号可选 `- * + • ○ ▪ –`；缩进宽度 2/4/8 空格；另有「有序编号自动重排」和「显示提示词优化按钮」开关。设置存浏览器 localStorage（键 `dsh.composerLists.settings`），即时生效。⚙ 弹层底部一行是 GitHub 链接（[github.com/wangjianghu/dsh-composer-lists](https://github.com/wangjianghu/dsh-composer-lists)）和「★ 觉得好用？点个 Star」：可以提问题，觉得好用也欢迎点个 Star。
 
 手写 `a.` `α.` `(3)` `①` 同样被识别为有序列表并参与自动重排（重排归一为层级样式；续号沿用当前行样式）。手改编号（如把 `2.` 改成 `7.`）不会被打断；之后任何内容编辑、粘贴整行列表项或删除整行都会即时重排。
 
@@ -69,12 +85,22 @@ It only ever drives its own DSH composer — never another editor on the page. T
 
 ## 安装
 
+**A. 从插件市场安装**：在 DSH「插件 → 发现」里添加收录本插件的索引源，搜索 composer lists 后安装。
+
+**B. 从 npm 安装（推荐）**：
+
 ```bash
-# npm 安装（推荐）
-npm install -g dsh-composer-lists
-# 或在 DSH 工作区内经 plugin_manager install_bundle 安装本仓库目录
+dsh plugin --profile desktop add dsh-composer-lists
 ```
 
-升级后（包括从 1.3.x 或 1.4.0 升到 1.4.1）需要完全退出并重启 DSH：Host 半的改动只在重启后生效。
+**C. 从 GitHub 安装**：
+
+```bash
+dsh plugin --profile desktop add "git+https://github.com/wangjianghu/dsh-composer-lists.git"
+```
+
+把 `desktop` 换成你实际使用的 profile 名。在 DSH 工作区内，也可以让 Agent 用 `plugin_manager install_bundle` 安装本仓库目录。
+
+从 1.3.x 或 1.4.0 升级需要完全退出并重启 DSH（Host 半的改动只在重启后生效）；1.4.1 → 1.4.2 只改了设置弹层（客户端半），升级后在插件页把本插件停用再启用一次即可同步到页面。
 
 本地开发：克隆后改代码，用 `set_plugin` 停用→启用一次即同步到页面（Host 半改动需重启 DSH）；`node --check client.js index.js && node test-pure.cjs && node test-runtime.cjs && node test-host.cjs` 全绿再提交。

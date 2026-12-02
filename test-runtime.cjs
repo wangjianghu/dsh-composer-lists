@@ -790,8 +790,9 @@ function mount ({ text = '', form = 'paragraphs', settings = {}, host: sharedHos
   })
   let renderSlot = null
   const t = key => key
+  const dicts = {} // every dictionary the plugin registers, by locale (v1.4.2: the settings footer's texts are asserted from them)
   mod.apply({
-    locale: { register: () => () => {}, bind: () => t },
+    locale: { register: (_namespace, locale, dict) => { dicts[locale] = dict; return () => {} }, bind: () => t },
     slots: {
       inject: (_name, fn) => fn(),
       register: (_def, render) => { renderSlot = render; return () => {} },
@@ -814,7 +815,7 @@ function mount ({ text = '', form = 'paragraphs', settings = {}, host: sharedHos
   }
   rerender()
   const session = {
-    host, react, edits: () => host.edits,
+    host, react, dicts, edits: () => host.edits,
     /** Dispatch one keydown through the document capture listener, then flush. */
     key (key, { shift = false, ctrl = false, meta = false, alt = false, code = '', target = null, flush = true } = {}) {
       const event = {
@@ -1236,6 +1237,38 @@ async function optimizeScenarios () {
     delete global.fetch
     s.unmount()
   }
+}
+
+// --- S (v1.4.2). The settings popover's footer: the repository address and the Star prompt ------
+{
+  const s = mount({ text: '', settings: { showOptimize: false } })
+  const [gear] = s.buttons()
+  gear.props.onClick() // openSettings reads the gear's rect; the popover mounts on the next render
+  s.flush()
+  const popover = collect(s.react.tree, element => typeof element.type === 'function' && element.props.position !== undefined)[0]
+  ok(popover !== undefined, 'S1 the gear opens the settings popover')
+  // This harness renders the root component only: the popover is rendered here by hand (its own two hooks take fresh slots).
+  const card = popover === undefined ? { children: [] } : popover.type(popover.props)
+  const foot = (card.children ?? []).find(child => child?.props?.class === 'clp-foot')
+  const body = (card.children ?? []).find(child => child?.props?.class === 'clp-tab-body')
+  const links = (foot?.children ?? []).filter(child => child?.type === 'a')
+  const [address, star] = links
+  const REPO = 'https://github.com/wangjianghu/dsh-composer-lists' // pinned: the links must lead to the project's repository
+  ok(foot !== undefined && card.children.at(-1) === foot && !(body?.children ?? []).includes(foot), 'S2 the footer is the popover\'s last line, outside the scrolling tab body')
+  ok(links.length === 2 && links.every(a => a.props.href === REPO && a.props.target === '_blank' && a.props.rel === 'noopener noreferrer'), 'S3 two plain links to the repository page, each a new tab without the opener and the referrer', show(links.map(a => [a.props.href, a.props.target, a.props.rel])))
+  ok(address !== undefined && address.children.at(-1) === 'GitHub' && address.children[0]?.type === 'svg' && address.children[0]?.props['aria-hidden'] === true && address.props.class === 'clp-foot-repo' && address.props.title === `repoTip · ${REPO}`, 'S4 the left link is the GitHub link — the mark and its name, no address in its text — and its tooltip names the repository', show(links.map(a => a.children.map(child => (typeof child === 'string' ? child : child.type)))))
+  // The mark is the official Octicon `mark-github-16`: its path is 571 characters long and starts and ends like the official one (compared byte for byte with the package on 2026-12-02).
+  eq([address?.children[0]?.children[0]?.props.d?.length, address?.children[0]?.children[0]?.props.d?.startsWith('M8 0c4.42 0 8 3.58 8 8'), address?.children[0]?.children[0]?.props.d?.endsWith('8-8Z')], [571, true, true], 'S10 the GitHub mark is the official Octicon path')
+  ok(star !== undefined && star.children.join('') === '★ starCta' && star.props.class === 'clp-foot-star' && star.props.title === 'starTip', 'S5 the right link is the Star prompt; its text and tooltip come from the dictionaries', show(star?.children))
+  eq(Object.keys(s.dicts.zh).sort().join(), Object.keys(s.dicts.en).sort().join(), 'S6 zh and en name the same keys')
+  eq([s.dicts.zh.starCta, s.dicts.en.starCta, s.dicts.zh.repoTip, s.dicts.en.repoTip, s.dicts.zh.starTip, s.dicts.en.starTip],
+    ['觉得好用？点个 Star', 'Find it useful? Leave a star', '项目主页（GitHub，在浏览器中打开）', 'Project home on GitHub (opens in your browser)', '去 GitHub 点个 Star（在浏览器中打开）', 'Leave a star on GitHub (opens in your browser)'],
+    'S7 the Star prompt and both tooltips exist in both languages')
+  // The gear's fake rect: top 500 → the popover's bottom edge 492 → 484px of room above it, 8px kept above its top.
+  eq(card.props.style.maxHeight, '484px', 'S8 the popover is never taller than the room above the gear (a short window scrolls the tab body instead of cutting off the title and the tabs)')
+  // One line (a user's request): the footer carries no repository address — only the GitHub name and the Star prompt (key names in this harness).
+  ok(links.every(a => a.children.every(child => typeof child !== 'string' || !/github\.com|\//.test(child))), 'S9 one line: no link text spells out the repository address', show(links.map(a => a.children.filter(child => typeof child === 'string'))))
+  s.unmount()
 }
 
 // --- J. Random key sequences never throw, never loop ----------------------

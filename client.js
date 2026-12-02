@@ -59,7 +59,12 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------
 
     /** Plugin version, mirrored into package.json — shown in the settings popover title. */
-    const PLUGIN_VERSION = '1.4.1'
+    const PLUGIN_VERSION = '1.4.2'
+
+    /** Project repository: the settings popover's footer links here (v1.4.2). */
+    const REPO_URL = 'https://github.com/wangjianghu/dsh-composer-lists'
+    /** The GitHub mark — Primer Octicons `mark-github-16` (MIT); the footer's repository link shows it. */
+    const GITHUB_MARK = 'M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z'
 
     /** Ordered marker styles: arabic `1.`, letter `a.`, greek `α.`, paren `(1)`, circle `①`. */
     const ORDERED_STYLES = ['arabic', 'letter', 'greek', 'paren', 'circle']
@@ -1865,6 +1870,14 @@ window.__ModuleLoader__.load({
       h('path', { d: 'M12.9 9.9a1.2 1.2 0 0 0 .24 1.32l.04.04a1.2 1.2 0 1 1-1.7 1.7l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.72 1.1v.12a1.2 1.2 0 1 1-2.4 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.2 1.2 0 1 1-1.7-1.7l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.72H2.5a1.2 1.2 0 1 1 0-2.4h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.2 1.2 0 1 1 1.7-1.7l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .72-1.1V2.5a1.2 1.2 0 1 1 2.4 0v.06a1.2 1.2 0 0 0 .72 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.2 1.2 0 1 1 1.7 1.7l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.72h.12a1.2 1.2 0 1 1 0 2.4h-.06a1.2 1.2 0 0 0-1.1.72Z' }))
     }
 
+    /** The GitHub mark at 13px, filled with the link's color. */
+    function githubIcon () {
+      return h('svg', {
+        viewBox: '0 0 16 16', width: 13, height: 13, fill: 'currentColor',
+        'aria-hidden': true, style: { display: 'block', flex: 'none' },
+      }, h('path', { d: GITHUB_MARK }))
+    }
+
     /** One four-point sparkle centered at (x,y) with radius r (filled). */
     function sparklePath (x, y, r) {
       return `M${x} ${y - r} Q${x} ${y} ${x + r} ${y} Q${x} ${y} ${x} ${y + r} Q${x} ${y} ${x - r} ${y} Q${x} ${y} ${x} ${y - r}Z`
@@ -1978,11 +1991,32 @@ window.__ModuleLoader__.load({
       ].map((row, i) => h('div', { key: i, class: 'clp-keys-row' },
         keyCaps(row.keys, row.altKeys),
         h('span', { class: 'clp-keys-desc' }, row.desc)))
+      /**
+       * v1.4.2: the popover footer — a GitHub link on the left (the GitHub mark
+       * and its name, standing for the repository address) and a Star prompt on
+       * the right, both plain links to the repository (a new tab, no referrer).
+       * One line under either tab; it never scrolls.
+       */
+      const footer = h('div', { class: 'clp-foot' },
+        h('a', {
+          class: 'clp-foot-repo', href: REPO_URL, title: `${t('repoTip')} · ${REPO_URL}`,
+          target: '_blank', rel: 'noopener noreferrer',
+        }, githubIcon(), 'GitHub'),
+        h('a', {
+          class: 'clp-foot-star', href: REPO_URL, title: t('starTip'),
+          target: '_blank', rel: 'noopener noreferrer',
+        }, `★ ${t('starCta')}`))
+      // v1.4.2: the popover grows upward from the gear, so it may never be taller
+      // than the room above it — position.bottom is its bottom edge, 8px above
+      // the gear, and the same 8px is kept above its top. In a short window the
+      // tab body scrolls instead of the title and the tabs being cut off.
+      const roomAbove = Math.max(200, position.bottom - 8)
       return createPortal(h('div', {
         class: 'clp-popover',
         style: {
           left: `${Math.max(8, Math.min(position.left, window.innerWidth - 340))}px`,
           bottom: `${Math.max(8, window.innerHeight - position.bottom)}px`,
+          maxHeight: `${roomAbove}px`,
         },
         role: 'dialog', 'aria-label': t('settings'),
       },
@@ -2034,7 +2068,7 @@ window.__ModuleLoader__.load({
             h('span', { class: 'clp-keys-title' }, t('keysTitle')),
             h('span', { class: 'clp-keys-scope' }, t('keysScope'))),
           ...keyRows),
-      ), document.body)
+      footer), document.body)
     }
 
     const CSS = `
@@ -2073,8 +2107,11 @@ window.__ModuleLoader__.load({
   background: var(--dsw-alias-bg-overlay);
   pointer-events: none;
 }
+/* v1.4.2: 432px + the footer (16px, see .clp-foot) + its flex gap (8px) — the
+   tab body keeps exactly the room it had before the footer existed. An inline
+   max-height caps it at the room above the gear (see SettingsPopover). */
 .clp-popover {
-  position: fixed; z-index: 2147483000; width: 340px; height: min(432px, calc(100vh - 24px));
+  position: fixed; z-index: 2147483000; width: 340px; height: min(456px, calc(100vh - 24px));
   overflow: hidden; padding: 10px 12px 10px; box-sizing: border-box;
   background: var(--dsw-alias-bg-overlay); color: var(--dsw-alias-label-primary);
   border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px;
@@ -2139,6 +2176,21 @@ window.__ModuleLoader__.load({
 }
 .clp-seg-btn + .clp-seg-btn { border-left: 1px solid var(--dsw-alias-border-l1); }
 .clp-seg-on { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+/* v1.4.2: the footer under the tabs — a GitHub link (mark + name) and the Star
+   prompt on one line (about 170px together against 316px of room), with no
+   rule above it (a user's request). The line-height is fixed so the footer
+   is exactly 16px tall — the popover's height above counts on it. flex-wrap
+   stays only as a last resort for a longer translation. */
+.clp-foot {
+  flex: none; display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 2px 10px; font-size: 11px; line-height: 16px;
+}
+.clp-foot a { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; color: var(--dsw-alias-label-tertiary); text-decoration: none; }
+.clp-foot a:hover { color: var(--dsw-alias-brand-primary); text-decoration: underline; }
+.clp-foot a:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; border-radius: 3px; }
+.clp-foot-repo { min-width: 0; }
+/* margin-left: auto keeps the Star prompt at the right, on one line or wrapped. */
+.clp-foot .clp-foot-star { flex: none; margin-left: auto; white-space: nowrap; color: var(--dsw-alias-label-secondary); }
 `
 
     // ------------------------------------------------------------------
@@ -2181,6 +2233,9 @@ window.__ModuleLoader__.load({
         orderedStyle: '有序样式',
         bulletStyle: '无序符号',
         level: '层级',
+        starCta: '觉得好用？点个 Star',
+        repoTip: '项目主页（GitHub，在浏览器中打开）',
+        starTip: '去 GitHub 点个 Star（在浏览器中打开）',
       },
       en: {
         title: 'Composer lists',
@@ -2217,6 +2272,9 @@ window.__ModuleLoader__.load({
         orderedStyle: 'Ordered style',
         bulletStyle: 'Bullet char',
         level: 'Level',
+        starCta: 'Find it useful? Leave a star',
+        repoTip: 'Project home on GitHub (opens in your browser)',
+        starTip: 'Leave a star on GitHub (opens in your browser)',
       },
     }
 
