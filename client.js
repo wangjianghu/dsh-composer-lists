@@ -46,6 +46,23 @@
  *           claims the composer its own button lives in (the host InputBar
  *           card), never another editor on the page, and one driver per
  *           composer even when the slot is registered twice.
+ *
+ * Two boundaries (v1.4.3):
+ *
+ *   code    a fenced code block (``` or ~~~, any indentation, paired the
+ *           CommonMark way) is code from its opening fence to its closing
+ *           fence inclusive, an unclosed one to the end of the draft. Its
+ *           lines are never list items: auto-renumbering leaves them byte
+ *           for byte, and Shift+Enter, Backspace, Tab and ⌘⇧7/8 are not
+ *           taken over while the caret — or either end of the selection —
+ *           rests on one of them, a selection that ends right after the
+ *           line break above a block included. The lists around a block
+ *           renumber as before, and a block indented into the item above it
+ *           belongs to that item: its list goes on below it, settled in the
+ *           same renumber (see listModel, renumberLines).
+ *   claimed preventDefault is the host's "this key is taken" signal. A
+ *           keydown that reaches the handler already prevented is another
+ *           handler's: the plugin neither edits nor prevents again.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-composer-lists',
@@ -59,7 +76,7 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------
 
     /** Plugin version, mirrored into package.json — shown in the settings popover title. */
-    const PLUGIN_VERSION = '1.4.2'
+    const PLUGIN_VERSION = '1.4.3'
 
     /** Project repository: the settings popover's footer links here (v1.4.2). */
     const REPO_URL = 'https://github.com/wangjianghu/dsh-composer-lists'
@@ -74,7 +91,6 @@ window.__ModuleLoader__.load({
     const DEFAULT_BULLETS = ['-', '*', '+', '•', '○', '▪']
     const BULLET_CHARS = ['-', '*', '+', '•', '○', '▪', '–']
     const LEVELS = DEFAULT_ORDERED.length
-
     const GREEK_LETTERS = 'αβγδεζηθικλμνξοπρστυφχψω'.split('')
     const CIRCLED_NUMBERS = (() => {
       const chars = []
@@ -214,6 +230,290 @@ window.__ModuleLoader__.load({
       return starts
     }
 
+    /** One fence line: any indentation, three or more backticks or tildes, then the info string. */
+    const FENCE_RE = /^(\s*)(`{3,}|~{3,})([^\n]*)$/
+    /**
+     * What a closing fence may have behind it: spaces and tabs only
+     * (CommonMark 4.5). Not other Unicode whitespace — "~~~" followed by an
+     * NBSP does not close, the block runs on. A lone carriage return is a
+     * line ending, not content.
+     */
+    const CLOSE_FENCE_TAIL_RE = /^[ \t]*\r?$/
+
+    /**
+     * Which lines of a draft are code, and which block they belong to. A
+     * fenced code block (CommonMark 4.5) opens with three or more backticks
+     * or tildes at ANY indentation — a backtick fence's info string may not
+     * contain a backtick — and closes with the next line of at least as many
+     * of the SAME character and nothing else; an unclosed fence runs to the
+     * end of the draft. Both fence lines and everything between them belong
+     * to the block. Blocks are numbered in the order of their opening fences,
+     * so two blocks back to back never read as one.
+     * @param {string[]} lines - the whole draft, one entry per line
+     * @returns {number[]} per line the number of its code block, or -1 when
+     *   the line lies outside every code block
+     */
+    function fenceMap (lines) {
+      const map = new Array(lines.length).fill(-1)
+      let open = null // {char, len}: the fence still to be closed
+      let block = -1
+      for (let k = 0; k < lines.length; k += 1) {
+        const line = lines[k]
+        // Lines without a fence character are neither opener nor closer.
+        if (line.indexOf('`') !== -1 || line.indexOf('~') !== -1) {
+          const m = FENCE_RE.exec(line)
+          if (m !== null) {
+            const char = m[2].charAt(0)
+            if (open === null) {
+              if (char !== '`' || !m[3].includes('`')) {
+                open = { char, len: m[2].length }
+                block += 1
+                map[k] = block
+                continue
+              }
+            } else if (char === open.char && m[2].length >= open.len && CLOSE_FENCE_TAIL_RE.test(m[3])) {
+              map[k] = block
+              open = null
+              continue
+            }
+          }
+        }
+        if (open !== null) map[k] = block
+      }
+      return map
+    }
+
+    /**
+     * Display column of `line`'s character `at`: a space is one column, a
+     * tab advances to the next 4-column stop.
+     */
+    function columnAt (line, at) {
+      let col = 0
+      for (let i = 0; i < at && i < line.length; i += 1) {
+        const ch = line.charAt(i)
+        col += ch === '\t' ? 4 - (col % 4) : 1
+      }
+      return col
+    }
+
+    /** Column of a fence line's marker: its whole indentation, in display columns. */
+    function fenceColumn (line) {
+      return columnAt(line, (/^\s*/.exec(line) ?? [''])[0].length)
+    }
+
+    /**
+     * Content column of an item line: where its text starts — past the marker
+     * and EVERY space / tab behind it ("1.    a" starts at column 6, not 3)
+     * — in display columns. A code block belongs to the item only when it is
+     * indented at least this far.
+     */
+    function contentColumn (line, it) {
+      let at = it.coreLen
+      while (at < line.length && (line.charAt(at) === ' ' || line.charAt(at) === '\t')) at += 1
+      return columnAt(line, at)
+    }
+
+    /**
+     * Whether the selection [start, end) — a collapsed caret when both are
+     * equal — rests on a line inside a fenced code block: the line of either
+     * end is code, or a code line lies in between. A selection that ends
+     * right after a line break (and not at the end of the draft) runs into
+     * the line below — replacing it swallows that break — so that line
+     * counts too, even when not one character of it is selected. Such a
+     * gesture is never taken over (v1.4.3).
+     */
+    function inFence (text, start, end) {
+      const lines = text.split('\n')
+      const fence = fenceMap(lines)
+      const lo = Math.max(0, Math.min(start, end))
+      const hi = Math.max(start, end)
+      const a = lineIndexOf(text, lo)
+      const runsBelow = hi > lo && hi < text.length && text.charAt(hi - 1) === '\n'
+      const b = lineIndexOf(text, runsBelow ? hi : Math.max(lo, hi - 1))
+      for (let k = a; k <= b; k += 1) {
+        if (fence[k] >= 0) return true
+      }
+      return false
+    }
+
+    /**
+     * The draft as the list planners see it — read ONCE, top to bottom:
+     *   fence        fenceMap(lines): the code lines and their block numbers,
+     *   items        parseItem per line — null on code lines and non-items,
+     *   blockColumn  per code block the column of its opening fence,
+     *   hasCode      whether the draft holds a code block at all,
+     *   blockFirst   per item line: the first line of its list block,
+     *   blockLast    ... and its last line,
+     *   blockOf      ... and the block's number,
+     *   size         per list block: how many items it holds,
+     *   ordinal      per item line: the item's number inside its list block
+     *                once the list is in order (null for a bullet),
+     *   leftAlone    per item line: a code block that belonged to this item
+     *                by the column its marker was WRITTEN at is not its
+     *                any more now that the marker is in order.
+     *
+     * Which items form one list block is decided in this very scan, together
+     * with every item's number — nothing is iterated:
+     *   - an item gets its number from the items above it (per indent level,
+     *     resetting when the list returns to a shallower level), so the
+     *     marker it will carry once the list is in order is known the moment
+     *     the scan reaches it — and with it the line's content column AS THE
+     *     WRITE RULE LEAVES IT: a rewritten marker takes the line the write
+     *     rule produces (its first space becomes one space, the rest stay),
+     *     a marker that stays keeps the line as written (CommonMark 5.2: the
+     *     text starts past the marker and the whitespace behind it);
+     *   - the items above stay open only while the lines below keep at least
+     *     their indentation; a code block belongs to the open items — the
+     *     list runs on below it — when its opening fence is indented at least
+     *     to the SHALLOWEST content column still open, judged by the
+     *     written columns. Shallower, and the list ends right there. EVERY
+     *     block is judged on its own opening line, back to back included;
+     *   - any other non-item line ends the list.
+     * It is all top-down: a block's verdict rests only on the lines above it,
+     * which are final by then. So the structure this scan finds is the one the
+     * renumbered draft will have, and renumbering to it once is a fixed
+     * point — there is no second pass to converge and no ceiling to hit.
+     * `lines` must be the WHOLE draft: everything depends on the lines above.
+     * `fences` may hand in the fence map of `lines` when the caller has it.
+     * `forced` says which lines a gesture restyles whatever their block looks
+     * like (`force`, as a predicate). Only a bullet cares: an ordered marker
+     * is rewritten whenever it differs, a bullet only when forced.
+     * A draft without a code block takes the fast path at the top: its list
+     * blocks are runs of adjacent items, as they always were.
+     */
+    function listModel (lines, fences, settings, forced = () => false) {
+      const fence = fences ?? fenceMap(lines)
+      let hasCode = false // most drafts hold no code block: settle that first, and stop at the first one
+      for (let k = 0; k < fence.length && !hasCode; k += 1) hasCode = fence[k] >= 0
+      const items = new Array(lines.length)
+      const blockFirst = new Array(lines.length)
+      const blockLast = new Array(lines.length)
+      if (!hasCode) {
+        let start = -1
+        for (let k = 0; k <= lines.length; k += 1) {
+          const it = k < lines.length ? parseItem(lines[k]) : null
+          if (k < lines.length) items[k] = it
+          if (it !== null) {
+            if (start < 0) start = k
+          } else if (start >= 0) {
+            for (let m = start; m < k; m += 1) { blockFirst[m] = start; blockLast[m] = k - 1 }
+            start = -1
+          }
+        }
+        return { fence, items, blockFirst, blockLast, hasCode }
+      }
+      const unit = settings.indentUnit
+      const blockColumn = []
+      const blockOf = new Array(lines.length)
+      const size = []
+      const firstOf = []
+      const lastOf = []
+      const ordinal = new Array(lines.length)
+      const leftAlone = new Array(lines.length)
+      const counters = new Map()
+      const indents = []
+      let block = -1
+      let lastItem = -1
+      let shallow = Infinity // the shallowest NORMALIZED content column still open
+      let written = Infinity // the same by the columns the markers were written at
+      const endList = () => {
+        block = -1
+        lastItem = -1
+        counters.clear()
+        indents.length = 0
+        shallow = Infinity
+        written = Infinity
+      }
+      for (let k = 0; k < lines.length; k += 1) {
+        if (fence[k] >= 0) {
+          items[k] = null // code is not an item
+          if (k === 0 || fence[k - 1] !== fence[k]) {
+            const col = blockColumn[fence[k]] = fenceColumn(lines[k])
+            if (lastItem >= 0 && col < shallow) {
+              // Too shallow for the open items: their list ends between them and this block.
+              if (reachesItem(lines, fence, k, written)) leftAlone[lastItem] = true
+              endList()
+            }
+          }
+          continue
+        }
+        const it = items[k] = parseItem(lines[k])
+        if (it === null) { endList(); continue }
+        if (block < 0) { block = size.length; size.push(0); firstOf[block] = k }
+        size[block] += 1
+        lastOf[block] = k
+        blockOf[k] = block
+        while (indents.length > 0 && indents[indents.length - 1] > it.indentLen) {
+          counters.delete(indents.pop())
+        }
+        if (indents.length === 0 || indents[indents.length - 1] < it.indentLen) indents.push(it.indentLen)
+        const level = Math.min(LEVELS - 1, levelOf(it.indentLen, unit))
+        // The marker this item carries once its list is in order.
+        let core
+        if (it.ordered) {
+          ordinal[k] = (counters.get(it.indentLen) ?? 0) + 1
+          counters.set(it.indentLen, ordinal[k])
+          core = renderOrderedCore(settings.orderedStyles[level], ordinal[k])
+        } else {
+          core = settings.bulletStyles[level]
+        }
+        // The content column of this line AS THE WRITE RULE LEAVES IT — the
+        // column a code block below is judged by, so that the renumbered draft
+        // is its own fixed point. A marker that is rewritten takes the line
+        // the write rule produces: the first space behind the marker becomes
+        // one space, every further one stays. A marker that stays keeps the
+        // line as written.
+        const indentCol = columnAt(lines[k], it.indentLen)
+        const changes = core !== lines[k].slice(it.indentLen, it.coreLen) && (it.ordered || forced(k))
+        const spacing = /^[ \t]*/.exec(it.rest.slice(1))[0] // what the write rule leaves of the spacing behind the marker
+        const column = changes ? columnAt(it.indent + core + ' ' + spacing, it.indent.length + core.length + 1 + spacing.length) : contentColumn(lines[k], it)
+        if (shallow > indentCol) shallow = Infinity // the items above stay open only while their indentation is kept
+        if (written > indentCol) written = Infinity
+        shallow = Math.min(shallow, column)
+        written = Math.min(written, contentColumn(lines[k], it))
+        leftAlone[k] = false
+        lastItem = k
+      }
+      for (let k = 0; k < lines.length; k += 1) {
+        if (items[k] === null) continue
+        blockFirst[k] = firstOf[blockOf[k]]
+        blockLast[k] = lastOf[blockOf[k]]
+      }
+      return { fence, items, blockFirst, blockLast, hasCode, blockColumn, blockOf, size, ordinal, leftAlone }
+    }
+
+    /**
+     * Whether, by the content columns the markers were WRITTEN at, the list
+     * would have run on past the code block opening at line `from` to an item
+     * below it — the case in which an item that ends up alone below a block
+     * that just left still keeps the marker the scan normalized it to.
+     */
+    function reachesItem (lines, fence, from, limit) {
+      let q = from
+      while (q < lines.length && fence[q] >= 0) {
+        if (fenceColumn(lines[q]) < limit) return false
+        const block = fence[q]
+        while (q < lines.length && fence[q] === block) q += 1
+      }
+      return q < lines.length && parseItem(lines[q]) !== null
+    }
+
+    /**
+     * The range [i, j] a Tab / promotion renumbers: the list block of the
+     * item lines [back, fwd] — the block's first and last line, both read
+     * from the scan. A plain line reaches over the item right beside it (as
+     * it always did) and no further than that item's block; a line next to a
+     * code block reaches nowhere, the block belongs to an item, not to it.
+     */
+    function gestureRange (model, back, fwd) {
+      const { items, blockFirst, blockLast } = model
+      let i = items[back] != null ? blockFirst[back] : back
+      if (items[back] == null && back > 0 && items[back - 1] != null) i = blockFirst[back - 1]
+      let j = items[fwd] != null ? blockLast[fwd] : fwd
+      if (items[fwd] == null && items[fwd + 1] != null) j = blockLast[fwd + 1]
+      return { i, j }
+    }
+
     /**
      * Rewrite the markers of every list block in `lines[i..j]`: ordered
      * numbers sequential per indent level in that level's configured style,
@@ -223,68 +523,122 @@ window.__ModuleLoader__.load({
      * `true` (every line), `false` (none) or the LAST line index up to which
      * it applies — so one pass can restyle the shifted lines and still
      * produce what the auto-renumber reaction would settle on for the rest
-     * of the block. `lone` names ONE single-item block line (by index) whose
-     * ordered marker also normalizes to the level's first marker — the line
-     * an exit left behind.
-     * Only `lines[i..j]` is parsed: callers pass sub-ranges of big drafts.
+     * of the block. `lone` is defined while an exit gesture is being applied
+     * (it carries the line the exit left behind): then every single-item
+     * ordered block normalizes to the level's first marker too — the one the
+     * exit left under the blank line, and any other there is (as it always
+     * did).
+     *
+     * A list block of two or more items is put in order; a single item keeps
+     * its marker — unless `force` or `lone` says otherwise, or the item was
+     * left alone by a code block that used to belong to it: then it keeps
+     * the marker the scan gave it, not the one it was written with (see
+     * listModel).
+     *
+     * Lines inside a fenced code block are not items (v1.4.3): they are
+     * never rewritten. Which code block belongs to which list — and so how
+     * far a list runs — is settled by the one scan in listModel, on the
+     * normalized columns; the renumbered draft is its own fixed point, in
+     * ONE pass, however long the chain of blocks. A draft without a code
+     * block takes the fast path: the list structure is runs of adjacent
+     * items and the loop is the original one.
+     * Only `lines[i..j]` is rewritten, but `lines` is the WHOLE draft — the
+     * blocks and the numbers depend on every line above. `changed` is
+     * reported against the ORIGINAL lines. `model` may hand in the scan of
+     * `lines` when the caller already has it.
      * @returns {{out:string[], changed:number[]}}
      */
-    function renumberLines (lines, i, j, settings, force, lone) {
+    function renumberLines (lines, i, j, settings, force, lone, model) {
       const unit = settings.indentUnit
       const forced = force === true
         ? () => true
         : typeof force === 'number' ? index => index <= force : () => false
-      const items = new Array(lines.length)
-      for (let k = Math.max(0, i); k <= Math.min(j, lines.length - 1); k += 1) items[k] = parseItem(lines[k])
+      const seen = model ?? listModel(lines, undefined, settings, forced)
+      const items = seen.items
       const out = lines.slice()
       const changed = []
-      let k = i
-      while (k <= j) {
-        if (items[k] == null) { k += 1; continue }
-        let e = k
-        while (e + 1 <= j && items[e + 1] != null) e += 1
-        const it0 = items[k]
-        if (e > k || forced(k) || (lone !== undefined && e === k && it0.ordered)) {
-          const counters = new Map()
-          const stack = []
-          for (let m = k; m <= e; m++) {
-            const it = items[m]
-            while (stack.length > 0 && stack[stack.length - 1] > it.indentLen) {
-              counters.delete(stack.pop())
-            }
-            if (stack.length === 0 || stack[stack.length - 1] < it.indentLen) stack.push(it.indentLen)
-            const level = Math.min(LEVELS - 1, levelOf(it.indentLen, unit))
-            if (it.ordered) {
-              const next = (counters.get(it.indentLen) ?? 0) + 1
-              counters.set(it.indentLen, next)
-              const core = renderOrderedCore(settings.orderedStyles[level], next)
-              if (core !== lines[m].slice(it.indentLen, it.coreLen)) {
-                out[m] = it.indent + core + ' ' + it.rest.replace(/^[ \t]/, '')
+      if (!seen.hasCode) {
+        let k = i
+        while (k <= j) {
+          if (items[k] == null) { k += 1; continue }
+          let e = k
+          while (e + 1 <= j && items[e + 1] != null) e += 1
+          const it0 = items[k]
+          if (e > k || forced(k) || (lone !== undefined && e === k && it0.ordered)) {
+            const counters = new Map()
+            const stack = []
+            for (let m = k; m <= e; m++) {
+              const it = items[m]
+              while (stack.length > 0 && stack[stack.length - 1] > it.indentLen) {
+                counters.delete(stack.pop())
+              }
+              if (stack.length === 0 || stack[stack.length - 1] < it.indentLen) stack.push(it.indentLen)
+              const level = Math.min(LEVELS - 1, levelOf(it.indentLen, unit))
+              if (it.ordered) {
+                const next = (counters.get(it.indentLen) ?? 0) + 1
+                counters.set(it.indentLen, next)
+                const core = renderOrderedCore(settings.orderedStyles[level], next)
+                if (core !== lines[m].slice(it.indentLen, it.coreLen)) {
+                  out[m] = it.indent + core + ' ' + it.rest.replace(/^[ \t]/, '')
+                  changed.push(m)
+                }
+              } else if (forced(m) && settings.bulletStyles[level] !== it.bullet) {
+                out[m] = it.indent + settings.bulletStyles[level] + ' ' + it.rest.replace(/^[ \t]/, '')
                 changed.push(m)
               }
-            } else if (forced(m) && settings.bulletStyles[level] !== it.bullet) {
-              out[m] = it.indent + settings.bulletStyles[level] + ' ' + it.rest.replace(/^[ \t]/, '')
-              changed.push(m)
             }
           }
+          k = e + 1
         }
-        k = e + 1
+        return { out, changed }
       }
-      return { out, changed }
+      // Where each rewritten marker ends, measured — not parsed. The parser
+      // knows single letters only: the 27th letter ordinal ("aa.") reads as
+      // plain text to it, and a plan that measured the marker by parsing
+      // would cut it off. `ends` is what the write rule just wrote down.
+      const ends = new Array(lines.length)
+      for (let k = Math.max(0, i); k <= Math.min(j, lines.length - 1); k += 1) {
+        const it = items[k]
+        if (it == null) continue // code, or not an item
+        // A single item keeps its marker unless one of these says otherwise.
+        const single = seen.size[seen.blockOf[k]] === 1
+        if (single && !forced(k) && !(lone !== undefined && it.ordered) && !seen.leftAlone[k]) continue
+        const level = Math.min(LEVELS - 1, levelOf(it.indentLen, unit))
+        if (it.ordered) {
+          const core = renderOrderedCore(settings.orderedStyles[level], seen.ordinal[k])
+          if (core !== lines[k].slice(it.indentLen, it.coreLen)) {
+            out[k] = it.indent + core + ' ' + it.rest.replace(/^[ \t]/, '')
+            ends[k] = it.indentLen + core.length + 1
+            changed.push(k)
+          }
+        } else if (forced(k) && settings.bulletStyles[level] !== it.bullet) {
+          out[k] = it.indent + settings.bulletStyles[level] + ' ' + it.rest.replace(/^[ \t]/, '')
+          ends[k] = it.indentLen + settings.bulletStyles[level].length + 1
+          changed.push(k)
+        }
+      }
+      return { out, changed, ends }
     }
-
     /**
      * Content-driven renumbering (typing, deleting, pasting): blocks with at
      * least two items, ordered markers only. Marker-scope replacement keeps
-     * the caret near the edit instead of the block end. `lone` optionally
-     * names one leftover single-item line whose marker restarts at 1.
+     * the caret near the edit instead of the block end. `lone` is defined
+     * while an exit gesture is applied (see renumberLines).
+     * A draft with a code block also gets, unenumerated, `markerEnds`: for
+     * EVERY line the pass rewrote, where its marker ends once written — for
+     * the caret arithmetic, which must not measure a multi-letter ordinal by
+     * parsing. Every line, not only the plan's first and last: the caret may
+     * rest on a "aa." in the middle of the range.
      * @returns {null|{start:number,end:number,text:string}}
      */
     function renumberPlan (text, settings, lone) {
       const lines = text.split('\n')
-      const { out, changed } = renumberLines(lines, 0, lines.length - 1, settings, false, lone)
+      const { out, changed, ends } = renumberLines(lines, 0, lines.length - 1, settings, false, lone)
       if (changed.length === 0) return null
-      return scopePlan(lines, changed[0], changed[changed.length - 1], out)
+      const last = changed[changed.length - 1]
+      const plan = scopePlan(lines, changed[0], last, out, lastOf(lines, out, ends, last))
+      if (ends !== undefined) Object.defineProperty(plan, 'markerEnds', { value: ends })
+      return plan
     }
 
     /**
@@ -359,6 +713,33 @@ window.__ModuleLoader__.load({
      * @param {{oldEnd:number,newEnd:number}} [last] - line b's prefix lengths
      *   (old line / new line) when they differ from the plain marker ends
      */
+    /**
+     * Where the marker of the rewritten line `k` ends. `ends` holds it as the
+     * write rule wrote it; a line the pass did not rewrite is parsed. The
+     * parser knows single letters only — the 27th letter ordinal ("aa.") is
+     * plain text to it — so a rewritten marker must never be measured by
+     * parsing: the plan would stop short of it and cut it off.
+     */
+    function newMarkerEnd (out, ends, k) {
+      return ends !== undefined && ends[k] !== undefined ? ends[k] : markerEndOf(out[k])
+    }
+
+    /**
+     * Where line `k`'s marker ends in a renumbered draft: as the renumber
+     * wrote it when it rewrote the line (renumberPlan's `markerEnds`, which
+     * holds every rewritten line), parsed otherwise — for the caret
+     * arithmetic.
+     */
+    function writtenMarkerEnd (renum, k, line) {
+      const ends = renum.markerEnds
+      return ends !== undefined && ends[k] !== undefined ? ends[k] : markerEndOf(line)
+    }
+
+    /** `scopePlan`'s last-line record for line `k` of a renumbered draft. */
+    function lastOf (lines, out, ends, k) {
+      return ends !== undefined && ends[k] !== undefined ? { oldEnd: markerEndOf(lines[k]), newEnd: ends[k] } : undefined
+    }
+
     function scopePlan (lines, a, b, out, last) {
       const starts = lineStarts(lines)
       const pieces = []
@@ -387,28 +768,45 @@ window.__ModuleLoader__.load({
      * applies first so the caret edit goes last. Rewrites BEFORE the caret
      * line fold into the plan itself — its span may start earlier, the
      * caret target is unaffected.
+     *
+     * Lines inside a fenced code block are not items (v1.4.3): they are left
+     * as they are and do not count when the toggle decides between "all of
+     * this kind → turn off" and "convert". The gesture is not taken over at
+     * all — null — when the caret line, or either end of a selection, is a
+     * code line.
      * @param {'bullet'|'ordered'} kind
      * @param {number} [caret] collapsed caret offset in `text` coordinates
      * @returns {{pre:{start:number,end:number,text:string}|null,
-     *   plan:{start:number,end:number,text:string}}}
+     *   plan:{start:number,end:number,text:string}}|null}
      */
     function togglePlan (text, a, b, kind, settings, caret) {
       const unit = settings.indentUnit
       const lines = text.split('\n')
       const last = Math.min(b, lines.length - 1)
+      // The fence map alone: the range's own items are parsed below, and the
+      // rest of the draft is read by the convergence pass.
+      const fence = fenceMap(lines)
+      if (fence[last] >= 0 || (caret === undefined && fence[a] >= 0)) return null
       const items = []
-      for (let k = a; k <= last; k++) items.push(parseItem(lines[k]))
-      const allItems = items.every(it => it !== null)
-      let remove = false
-      if (allItems && items.length > 0) {
-        remove = kind === 'bullet'
-          ? items.every(it => !it.ordered)
-          : items.every(it => it.ordered)
+      let live = 0 // lines of the range that are not code
+      for (let k = a; k <= last; k++) {
+        if (fence[k] >= 0) { items.push(null); continue }
+        live += 1
+        items.push(parseItem(lines[k]))
       }
+      if (live === 0) return null
+      let allItems = true // every non-code line already carries a marker of this kind
+      for (let idx = 0; idx < items.length; idx++) {
+        if (fence[a + idx] >= 0) continue
+        const it = items[idx]
+        if (it === null || (kind === 'bullet' ? it.ordered : !it.ordered)) { allItems = false; break }
+      }
+      const remove = allItems
       const out = lines.slice()
       const counters = new Map()
       let prevIndent = null
       for (let k = a; k <= last; k++) {
+        if (fence[k] >= 0) continue // code stays as it is
         const it = items[k - a]
         if (remove) {
           out[k] = stripMarker(lines[k])
@@ -427,11 +825,13 @@ window.__ModuleLoader__.load({
       }
       // Converge to what the auto-renumber reaction would settle on; doing
       // it here keeps the reaction idle after the edit.
-      const norm = renumberLines(out, 0, out.length - 1, settings, false).out
+      const { out: norm, ends: normEnds } = renumberLines(out, 0, out.length - 1, settings, false)
       let from = a
       for (let k = 0; k < a; k += 1) {
         if (norm[k] !== lines[k]) { from = k; break }
       }
+      // The plan never begins on a code line: the leading ones are unchanged.
+      while (from < last && fence[from] >= 0) from += 1
       let firstTrail = -1
       let lastTrail = -1
       for (let k = last + 1; k < lines.length; k += 1) {
@@ -452,14 +852,14 @@ window.__ModuleLoader__.load({
         const outer = markerEndOf(lines[k])
         const indentLen = items[k - a].indentLen
         if (parseItem(out[k]) === null) return { oldEnd: outer, newEnd: indentLen }
-        return { oldEnd: outer + markerEndOf(out[k]) - indentLen, newEnd: markerEndOf(norm[k]) }
+        return { oldEnd: outer + markerEndOf(out[k]) - indentLen, newEnd: newMarkerEnd(norm, normEnds, k) }
       }
       if (caret === undefined) {
         // Selection: one marker-scope replacement reaching back/forward to
         // every line the convergence touched; the caret parks after the
         // final marker as before.
         const b = Math.max(last, lastTrail)
-        return { pre: null, plan: markerScopePlan(text, from, b, norm, remove && b === last ? stripPrefix(last) : undefined) }
+        return { pre: null, plan: markerScopePlan(text, from, b, norm, remove && b === last ? stripPrefix(last) : lastOf(lines, norm, normEnds, b)) }
       }
       const lastStart = lineRange(text, last, last).start
       const lastEnd = lineRange(text, last, last).end
@@ -467,14 +867,14 @@ window.__ModuleLoader__.load({
       // an off-line caret can never pull the '\n' past the line end into
       // the replacement (which would overlap `pre`).
       const caretOnLine = Math.min(Math.max(caret, lastStart), lastEnd)
-      const prefix = remove ? stripPrefix(last) : { oldEnd: markerEndOf(lines[last]), newEnd: markerEndOf(norm[last]) }
+      const prefix = remove ? stripPrefix(last) : { oldEnd: markerEndOf(lines[last]), newEnd: newMarkerEnd(norm, normEnds, last) }
       const oldEnd = lastStart + prefix.oldEnd
       const contentOffset = Math.max(0, caretOnLine - oldEnd)
       const pieces = []
       for (let k = from; k < last; k++) pieces.push(norm[k])
       pieces.push(norm[last].slice(0, Math.min(norm[last].length, prefix.newEnd + contentOffset)))
       return {
-        pre: firstTrail >= 0 ? markerScopePlan(text, firstTrail, lastTrail, norm) : null,
+        pre: firstTrail >= 0 ? markerScopePlan(text, firstTrail, lastTrail, norm, lastOf(lines, norm, normEnds, lastTrail)) : null,
         plan: { start: lineRange(text, from, from).start, end: Math.max(caretOnLine, oldEnd), text: pieces.join('\n') },
       }
     }
@@ -492,23 +892,25 @@ window.__ModuleLoader__.load({
      * reaction would through `plan.pre` — applied FIRST by the caller, so
      * the caret edit stays last and the reaction stays idle (its own edit
      * would have dragged the caret onto a later line).
+     *
+     * Lines inside a fenced code block are not items (v1.4.3): they are never
+     * shifted, and the block extends across a code block that belongs to one
+     * of its items. The gesture is not taken over at all — null — when the
+     * caret line, or either end of a selection, is a code line.
      * @returns {null|{start:number,end:number,text:string,pre?:{start:number,end:number,text:string}}}
      */
     function indentPlan (text, a, b, direction, settings, caret) {
       const unit = settings.indentUnit
       const lines = text.split('\n')
       const last = Math.min(b, lines.length - 1)
-      const items = lines.map(parseItem)
+      const model = listModel(lines, undefined, settings)
+      const items = model.items
+      if (model.fence[last] >= 0 || (caret === undefined && model.fence[a] >= 0)) return null
       let any = false
       for (let k = a; k <= last; k++) {
         if (items[k] !== null) { any = true; break }
       }
       if (!any) return null
-      // Extend to the whole list block so sibling markers re-number too.
-      let i = a
-      while (i > 0 && items[i - 1] !== null) i -= 1
-      let j = last
-      while (j + 1 < lines.length && items[j + 1] !== null) j += 1
       const shifted = lines.slice()
       for (let k = a; k <= last; k++) {
         const it = items[k]
@@ -517,11 +919,20 @@ window.__ModuleLoader__.load({
           ? ' '.repeat(unit) + lines[k]
           : lines[k].slice(Math.min(unit, it.indentLen))
       }
-      // ONE pass over the block: lines up to the caret line are restyled as
-      // an explicit level change (single items and bullets included); the
-      // later ones get exactly what the auto-renumber reaction would settle
-      // on, so nothing is left for it to do.
-      const { out } = renumberLines(shifted, i, j, settings, caret === undefined ? true : last)
+      // The whole list block, so sibling markers re-number too. Lines up to
+      // the caret line are restyled as an explicit level change (single items
+      // and bullets included); the later ones get exactly what the
+      // auto-renumber reaction would settle on, so nothing is left for it to
+      // do. The shift moves the item's indentation, so a code block may join
+      // the list — or leave it: the lists the gesture can move are the ones
+      // holding the shifted lines, in the draft as it was and as it is now.
+      // The wider range covers both, the tail included either way.
+      const before = gestureRange(model, a, last)
+      const after = listModel(shifted, model.fence, settings, caret === undefined ? () => true : index => index <= last)
+      const now = gestureRange(after, a, last)
+      const i = Math.min(before.i, now.i)
+      const j = Math.max(before.j, now.j)
+      const { out, ends } = renumberLines(shifted, i, j, settings, caret === undefined ? true : last, undefined, after)
       // A plan that would not change a single line (e.g. outdent at top
       // level with an already-normalized marker) must stay native so Tab
       // keeps its focus-move meaning instead of firing a no-op edit.
@@ -530,7 +941,10 @@ window.__ModuleLoader__.load({
         if (out[k] !== lines[k]) { touched = true; break }
       }
       if (!touched) return null
-      if (caret === undefined) return markerScopePlan(text, i, j, out)
+      // The plan never begins on a code line: the leading ones are unchanged.
+      let from = i
+      while (from < last && model.fence[from] >= 0) from += 1
+      if (caret === undefined) return markerScopePlan(text, from, j, out, lastOf(lines, out, ends, j))
       // Caret-scoped plan: the last line carries the new prefix plus the
       // SAME content offset the caret had, and the replacement ends at the
       // caret — insertText then parks it exactly there. Clamp the caret to
@@ -541,11 +955,11 @@ window.__ModuleLoader__.load({
       const caretOnLine = Math.min(Math.max(caret, lastStart), lastEnd)
       const oldEnd = lastStart + markerEndOf(lines[last])
       const contentOffset = Math.max(0, caretOnLine - oldEnd)
-      const newEnd = markerEndOf(out[last])
+      const newEnd = newMarkerEnd(out, ends, last)
       const pieces = []
-      for (let k = i; k < last; k++) pieces.push(out[k])
+      for (let k = from; k < last; k++) pieces.push(out[k])
       pieces.push(out[last].slice(0, Math.min(out[last].length, newEnd + contentOffset)))
-      const plan = { start: lineRange(text, i, i).start, end: Math.max(caretOnLine, oldEnd), text: pieces.join('\n') }
+      const plan = { start: lineRange(text, from, from).start, end: Math.max(caretOnLine, oldEnd), text: pieces.join('\n') }
       // Later siblings (beyond `last`, restyled reaction-style by the same pass).
       let firstTrail = -1
       let lastTrail = -1
@@ -555,7 +969,7 @@ window.__ModuleLoader__.load({
           lastTrail = k
         }
       }
-      if (firstTrail >= 0) plan.pre = markerScopePlan(text, firstTrail, lastTrail, out)
+      if (firstTrail >= 0) plan.pre = markerScopePlan(text, firstTrail, lastTrail, out, lastOf(lines, out, ends, lastTrail))
       return plan
     }
 
@@ -568,12 +982,15 @@ window.__ModuleLoader__.load({
      * numbered/bulleted line can space out a paragraph (further breaks keep
      * blanking); only when the item is the draft's sole content does the
      * exit clear the draft entirely.
+     * Not planned on a line inside a fenced code block, nor for a selection
+     * with an end on one (v1.4.3): `consume` is false and the key stays native.
      * @returns {{consume:boolean, plan:{start:number,end:number,text:string}|null,
      *   exited:boolean}}
      */
     function continuationPlan (text, caretStart, caretEnd, settings) {
       caretStart = Math.max(0, Math.min(caretStart, text.length))
       caretEnd = Math.max(0, Math.min(caretEnd, text.length))
+      if (inFence(text, caretStart, caretEnd)) return { consume: false, plan: null, exited: false }
       const { start: lineStart, end: lineEnd } = lineBounds(text, caretStart)
       const line = text.slice(lineStart, lineEnd)
       const it = parseItem(line)
@@ -651,7 +1068,7 @@ window.__ModuleLoader__.load({
         const inLine = C - lineStarts(aLines)[k]
         const startT = lineStarts(tLines)[k]
         const oldPrefix = markerEndOf(aLines[k])
-        const newPrefix = markerEndOf(tLines[k])
+        const newPrefix = writtenMarkerEnd(renum, k, tLines[k])
         const caretT = Math.min(T.length, inLine < oldPrefix
           ? startT + Math.min(inLine, newPrefix)
           : startT + newPrefix + (inLine - oldPrefix))
@@ -697,7 +1114,7 @@ window.__ModuleLoader__.load({
       const T = text.slice(0, plan.start) + plan.text + text.slice(plan.end)
       const tLines = T.split('\n')
       const a = lineIndexOf(text, plan.start)
-      const prefix = markerEndOf(tLines[a])
+      const prefix = writtenMarkerEnd(plan, a, tLines[a])
       // Coordinates are in the draft AFTER `plan` applied (same start: the
       // range begins here, and its line keeps its index).
       return [plan, { start: plan.start, end: plan.start + prefix, text: tLines[a].slice(0, prefix) }]
@@ -725,10 +1142,13 @@ window.__ModuleLoader__.load({
      * empty) and `anchorTextAfterContent` (the caret anchors in a text
      * node past its content, inside the previous line's block — the
      * "user put me at the list line's end" signal).
+     * A caret — or either end of the selection — on a line of a fenced code
+     * block is never a list gesture (v1.4.3): native, blank-growing included.
      * @returns {{kind:'insert', plan:{start:number,end:number,text:string},
      *   exited:boolean, renum:boolean}|{kind:'native'}}
      */
     function seDecision (text, spanStart, spanEnd, dom, exitPending, settings) {
+      if (inFence(text, spanStart, spanEnd)) return { kind: 'native' }
       // Caret physically inside an EMPTY block: the user is visually on a
       // blank line. The native break inside an empty paragraph does not
       // accumulate a visible second blank line, and inserting '\n' at
@@ -752,6 +1172,8 @@ window.__ModuleLoader__.load({
           caretStart -= 1
         }
       }
+      // The reattributed caret may now rest on the code line above the blank.
+      if (caretStart < Math.min(spanStart, spanEnd) && inFence(text, caretStart, caretEnd)) return { kind: 'native' }
       const { consume, plan, exited } = continuationPlan(text, caretStart, caretEnd, settings)
       if (consume) return { kind: 'insert', renum: true, exited, plan }
       // Not a list interaction. On an EMPTY line the native break inserts
@@ -780,6 +1202,8 @@ window.__ModuleLoader__.load({
      *   mode:'none'|'promote'|'delete'|'exit'}}
      */
     function backspacePlan (text, caret, settings) {
+      // v1.4.3: a "10. " inside a fenced code block is text, not a marker.
+      if (inFence(text, caret, caret)) return { consume: false, plan: null, mode: 'none' }
       const { start: lineStart, end: lineEnd } = lineBounds(text, caret)
       const line = text.slice(lineStart, lineEnd)
       const it = parseItem(line)
@@ -814,26 +1238,30 @@ window.__ModuleLoader__.load({
      * replacement scope stops at THIS line's marker so the caret lands right
      * after the promoted marker on the same line. Later siblings converge the
      * way the auto-renumber reaction would through `plan.pre` — applied
-     * first by the caller, so the caret edit stays last.
+     * first by the caller, so the caret edit stays last. The block reaches
+     * across a code block that belongs to one of its items (v1.4.3).
      * @returns {null|{start:number,end:number,text:string,pre?:{start:number,end:number,text:string}}}
      */
     function promotePlan (text, caret, settings) {
       const unit = Math.max(2, settings.indentUnit)
       const lineIdx = lineIndexOf(text, caret)
       const lines = text.split('\n')
-      const it = parseItem(lines[lineIdx])
-      if (it === null || it.indentLen <= 0) return null
+      const model = listModel(lines, undefined, settings)
+      const it = model.items[lineIdx]
+      if (it == null || it.indentLen <= 0) return null
       const shifted = lines.slice()
       shifted[lineIdx] = lines[lineIdx].slice(Math.min(unit, it.indentLen))
-      let i = lineIdx
-      while (i > 0 && parseItem(lines[i - 1]) !== null) i -= 1
-      let j = lineIdx
-      while (j + 1 < lines.length && parseItem(lines[j + 1]) !== null) j += 1
-      // One pass: lines up to this one restyle as the explicit level change
-      // they are; the later siblings get what the auto-renumber reaction
-      // would settle on (they ride on plan.pre).
-      const { out } = renumberLines(shifted, i, j, settings, lineIdx)
-      const plan = markerScopePlan(text, i, lineIdx, out)
+      // Lines up to this one restyle as the explicit level change they are;
+      // the later siblings get what the auto-renumber reaction would settle
+      // on (they ride on plan.pre). As with Tab (see indentPlan), the range
+      // is the union of the item's list before and after the shift.
+      const before = gestureRange(model, lineIdx, lineIdx)
+      const after = listModel(shifted, model.fence, settings, index => index <= lineIdx)
+      const now = gestureRange(after, lineIdx, lineIdx)
+      const i = Math.min(before.i, now.i)
+      const j = Math.max(before.j, now.j)
+      const { out, ends } = renumberLines(shifted, i, j, settings, lineIdx, undefined, after)
+      const plan = markerScopePlan(text, i, lineIdx, out, lastOf(lines, out, ends, lineIdx))
       let firstTrail = -1
       let lastTrail = -1
       for (let k = lineIdx + 1; k <= j; k += 1) {
@@ -842,7 +1270,7 @@ window.__ModuleLoader__.load({
           lastTrail = k
         }
       }
-      if (firstTrail >= 0) plan.pre = markerScopePlan(text, firstTrail, lastTrail, out)
+      if (firstTrail >= 0) plan.pre = markerScopePlan(text, firstTrail, lastTrail, out, lastOf(lines, out, ends, lastTrail))
       return plan
     }
 
@@ -1252,7 +1680,13 @@ window.__ModuleLoader__.load({
           caretProbe = span.start + 1
         }
         const a = lineIndexOf(text, Math.min(span.start, span.end))
-        const b = lineIndexOf(text, caretProbe)
+        let b = lineIndexOf(text, caretProbe)
+        // A selection that ends right after a line break runs into the line
+        // below (v1.4.3): replacing it swallows that break. When that line is
+        // code it counts as the selection's last line, and the planners —
+        // which take an end on a code line as "not taken over" — see it.
+        if (!collapsed && span.end < text.length && text.charAt(span.end - 1) === '\n'
+          && inFence(text, span.end, span.end)) b = lineIndexOf(text, span.end)
         return { span, a: Math.min(a, b), b: Math.max(a, b), collapsed, text }
       }, [liveText])
 
@@ -1369,6 +1803,12 @@ window.__ModuleLoader__.load({
           return true
         }
         const onKey = (e) => {
+          // v1.4.3: preventDefault is the host's "this key is taken" signal
+          // (dsh-client-shortcuts hands it to dispatch, the dismiss handlers
+          // return on it). A keydown that arrives already prevented belongs to
+          // the handler that claimed it: no edit, no second preventDefault,
+          // no bookkeeping — as far as this plugin is concerned, no key.
+          if (e.defaultPrevented) return
           const state = inputRef.current
           const actions = actionsRef.current
           if (state === null || actions === null) return
@@ -1587,7 +2027,9 @@ window.__ModuleLoader__.load({
             // Collapsed caret: the plan ends at the caret's content offset,
             // so the toggle parks it on the same content character.
             const caret = sel.collapsed ? Math.max(sel.span.start, sel.span.end) : undefined
-            const { pre, plan } = togglePlan(sel.text, sel.a, sel.b, kind, settingsRef.current, caret)
+            const toggle = togglePlan(sel.text, sel.a, sel.b, kind, settingsRef.current, caret)
+            if (toggle === null) return // v1.4.3: the caret is on a code line — keep the native key
+            const { pre, plan } = toggle
             // Renumbering past the caret line goes FIRST — the caret edit
             // must be the last insertText, which is where the caret parks.
             const preApplied = pre !== null && applyPlan(pre, editable)
@@ -2299,6 +2741,7 @@ window.__ModuleLoader__.load({
         parseItem, renderOrderedCore, renumberPlan, onlyMarkerEdit, togglePlan, indentPlan,
         continuationPlan, backspacePlan, promotePlan, arrowJump, lineBounds, lineRange,
         lineIndexOf, meaninglessText, seDecision, caretAnchoredEdits, reactionEdits, exitLoneLine,
+        fenceMap, inFence, fenceColumn,
       },
     }
   },

@@ -286,7 +286,7 @@ async function main () {
   eq((await run({ body: '{bad json' })).res.status, 400, 'invalid JSON 400')
   eq((await run({ body: JSON.stringify({}) })).res.status, 400, 'missing text 400')
   eq((await run({ body: bodyOf('x'.repeat(65537)) })).res.status, 400, 'over-length text 400')
-  eq((await run({ body: bodyOf('哈哈哈哈哈哈哈') })).res.status, 400, 'meaningless text 400')
+  eq((await run({ body: bodyOf('啊啊啊啊啊啊啊') })).res.status, 400, 'meaningless text 400')
   eq((await run({ body: ['x'.repeat(200000), 'x'.repeat(200000)] })).res.status, 413, 'oversize body 413')
 
   // 11. Client disconnects mid-stream → no reply written. The chunks are

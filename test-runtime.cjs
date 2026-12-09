@@ -595,6 +595,13 @@ function placeCaret (host, offset, options) {
   host.select(caretPoint(host.editable, offset, options))
 }
 
+/** Select the detect range [from, to) of the composer, anchor at `from`. */
+function selectRange (host, from, to) {
+  const anchor = caretPoint(host.editable, from)
+  const focus = caretPoint(host.editable, to)
+  selection = { anchorNode: anchor.node, anchorOffset: anchor.offset, focusNode: focus.node, focusOffset: focus.offset }
+}
+
 /**
  * Replace the detect range [start,end) with `text` inside the composer DOM.
  * Returns the DOM point where the caret rests after the insertion.
@@ -816,14 +823,20 @@ function mount ({ text = '', form = 'paragraphs', settings = {}, host: sharedHos
   rerender()
   const session = {
     host, react, dicts, edits: () => host.edits,
-    /** Dispatch one keydown through the document capture listener, then flush. */
-    key (key, { shift = false, ctrl = false, meta = false, alt = false, code = '', target = null, flush = true } = {}) {
+    /**
+     * Dispatch one keydown through the document capture listener, then flush.
+     * `prevented` hands the listener an event another handler already called
+     * preventDefault() on (v1.4.3); the returned event counts how often the
+     * plugin itself called preventDefault / stopPropagation.
+     */
+    key (key, { shift = false, ctrl = false, meta = false, alt = false, code = '', target = null, flush = true, prevented = false } = {}) {
       const event = {
         key, shiftKey: shift, ctrlKey: ctrl, metaKey: meta, altKey: alt, code,
-        repeat: false, isComposing: false, keyCode: 0, defaultPrevented: false,
+        repeat: false, isComposing: false, keyCode: 0, defaultPrevented: prevented,
+        preventCalls: 0, stopCalls: 0,
         target: target ?? host.editable,
-        preventDefault () { this.defaultPrevented = true },
-        stopPropagation () {},
+        preventDefault () { this.preventCalls += 1; this.defaultPrevented = true },
+        stopPropagation () { this.stopCalls += 1 },
       }
       document.dispatch('keydown', event)
       if (flush === true) rerender()
@@ -882,7 +895,7 @@ ComposerHost.prototype.toSingleParagraph = function () {
 // Scenarios
 // ---------------------------------------------------------------------------
 
-module.exports = { mount, mounted, placeCaret, ComposerHost, layout, caretPoint, offsetOfPoint, resolveOffset, FakeElement, spanOf, collect }
+module.exports = { mount, mounted, placeCaret, selectRange, ComposerHost, layout, caretPoint, offsetOfPoint, resolveOffset, FakeElement, spanOf, collect }
 
 if (require.main !== module) {
   // Imported as a harness library (property tests live in test-properties.cjs).
@@ -1268,6 +1281,565 @@ async function optimizeScenarios () {
   eq(card.props.style.maxHeight, '484px', 'S8 the popover is never taller than the room above the gear (a short window scrolls the tab body instead of cutting off the title and the tabs)')
   // One line (a user's request): the footer carries no repository address — only the GitHub name and the Star prompt (key names in this harness).
   ok(links.every(a => a.children.every(child => typeof child !== 'string' || !/github\.com|\//.test(child))), 'S9 one line: no link text spells out the repository address', show(links.map(a => a.children.filter(child => typeof child === 'string'))))
+  s.unmount()
+}
+
+// --- N (v1.4.3). Fenced code blocks: code is not list material ------------
+// The paste from the bug report: a code block between a paragraph and a list.
+const CODE_BLOCK = ['日志片段：', '', '```', '10. exact log ID', '20. exact log ID', '```', '', '处理步骤：', '1. 第一步', '2. 第二步'].join('\n')
+const after = (text, needle) => text.indexOf(needle) + needle.length
+{
+  // 1. Auto-renumber on: the pasted code block stays verbatim.
+  const s = mount({ text: '' })
+  s.replace(0, 0, CODE_BLOCK)
+  eq(s.draft(), CODE_BLOCK, 'N1 auto-renumber on: a code block pasted through insertText stays verbatim')
+  eq(s.edits().length, 0, 'N1 the reaction makes no edit')
+  s.unmount()
+  const unrenumbered = CODE_BLOCK.replace('1. 第一步\n2. 第二步', '5. 第一步\n7. 第二步')
+  const t = mount({ text: '' })
+  t.replace(0, 0, unrenumbered)
+  eq(t.draft(), CODE_BLOCK, 'N1 the list outside the block still renumbers after a paste')
+  t.unmount()
+  const d = mount({ text: '' })
+  d.host.actions.setDraft(CODE_BLOCK)
+  d.flush()
+  eq(d.draft(), CODE_BLOCK, 'N1 auto-renumber on: a code block set through setDraft stays verbatim')
+  eq(d.edits().length, 0, 'N1 the reaction makes no edit after setDraft')
+  d.unmount()
+}
+// 2. Shift+Enter on a code line: nothing happens, whatever the switch says.
+for (const form of ['paragraphs', 'single']) {
+  for (const autoRenumber of [false, true]) {
+    for (const line of ['10. exact log ID', '20. exact log ID']) {
+      const s = mount({ text: CODE_BLOCK, form, settings: { autoRenumber } })
+      s.caret(after(CODE_BLOCK, line))
+      const event = s.key('Enter', { shift: true })
+      eq([s.draft(), s.edits().length, event.defaultPrevented, event.preventCalls, event.stopCalls], [CODE_BLOCK, 0, false, 0, 0],
+        `N2 Shift+Enter at the end of "${line}" [${form}, auto-renumber ${autoRenumber ? 'on' : 'off'}]: no edit, the key stays native`)
+      s.unmount()
+    }
+  }
+}
+// 3. Every other list gesture inside a code block is left to the host too,
+//    switch on or off — and "not taken over" means no edit, no preventDefault
+//    and no stopPropagation.
+const UNTOUCHED = [CODE_BLOCK, 0, false, 0, 0] // draft, edits, defaultPrevented, preventDefault calls, stopPropagation calls
+{
+  const GESTURES = [
+    ['Backspace right after "10. "', 'Backspace', {}, '10. '],
+    ['Tab', 'Tab', {}, '10. exact log ID'],
+    ['Shift+Tab', 'Tab', { shift: true }, '10. exact log ID'],
+    ['⌘⇧7', '&', { shift: true, meta: true, code: 'Digit7' }, '20. exact log ID'],
+    ['⌘⇧8', '*', { shift: true, meta: true, code: 'Digit8' }, '20. exact log ID'],
+  ]
+  const SWITCH = ['on', 'off']
+  for (const switch_ of SWITCH) {
+    for (const [label, key, mods, at] of GESTURES) {
+      const s = mount({ text: CODE_BLOCK, settings: { autoRenumber: switch_ === 'on' } })
+      s.caret(after(CODE_BLOCK, at))
+      const event = s.key(key, mods)
+      eq([s.draft(), s.edits().length, event.defaultPrevented, event.preventCalls, event.stopCalls], UNTOUCHED,
+        `N3 ${label} inside the code block is not taken over (auto-renumber ${switch_})`)
+      s.unmount()
+    }
+  }
+  for (const form of ['paragraphs', 'single']) {
+    // A blank line INSIDE a code block: the blank-growing branch must not fire.
+    const text = '```\nfoo\n\nbar\n```\n1. x'
+    for (const switch_ of SWITCH) {
+      const s = mount({ text, form, settings: { autoRenumber: switch_ === 'on' } })
+      s.caret(8)
+      const event = s.key('Enter', { shift: true })
+      eq([s.draft(), s.edits().length, event.defaultPrevented, event.preventCalls, event.stopCalls], [text, 0, false, 0, 0],
+        `N3 Shift+Enter on a blank line inside a code block is not taken over [${form}, auto-renumber ${switch_}]`)
+      s.unmount()
+    }
+  }
+  for (const switch_ of SWITCH) {
+    const text = '1. a\n   ```\n   10. x\n   ```\n2. b'
+    const s = mount({ text, settings: { autoRenumber: switch_ === 'on' } })
+    s.caret(after(text, '   10. '))
+    const event = s.key('Backspace')
+    eq([s.draft(), s.edits().length, event.defaultPrevented, event.preventCalls, event.stopCalls], [text, 0, false, 0, 0],
+      `N3 Backspace after "10. " inside a block embedded in a list item is not taken over — no promotion (auto-renumber ${switch_})`)
+    s.unmount()
+  }
+  const SELECTIONS = [
+    ['ending inside the block', after(CODE_BLOCK, '20. exact log ID'), CODE_BLOCK.length],
+    ['starting on the opening fence', CODE_BLOCK.indexOf('```'), after(CODE_BLOCK, '2. 第二步')],
+  ]
+  for (const switch_ of SWITCH) {
+    for (const [label, key, mods] of [
+      ['Tab', 'Tab', {}], ['Shift+Tab', 'Tab', { shift: true }],
+      ['⌘⇧7', '&', { shift: true, meta: true, code: 'Digit7' }], ['⌘⇧8', '*', { shift: true, meta: true, code: 'Digit8' }],
+    ]) {
+      for (const [where, from, to] of SELECTIONS) {
+        const s = mount({ text: CODE_BLOCK, settings: { autoRenumber: switch_ === 'on' } })
+        selectRange(s.host, from, to)
+        const event = s.key(key, mods)
+        eq([s.draft(), s.edits().length, event.defaultPrevented, event.preventCalls, event.stopCalls], UNTOUCHED,
+          `N3 ${label} on a selection ${where} is not taken over (auto-renumber ${switch_})`)
+        s.unmount()
+      }
+    }
+  }
+}
+// 4. Pure caret moves are not list editing: they keep their behaviour in code.
+{
+  const s = mount({ text: CODE_BLOCK })
+  s.caret(after(CODE_BLOCK, '10. '))
+  const event = s.key('ArrowLeft')
+  eq([s.draft(), s.caret(), event.defaultPrevented], [CODE_BLOCK, CODE_BLOCK.indexOf('10. exact log ID'), true], 'N4 inside a code block ← still hops over the "10. " prefix (a caret move, no edit)')
+  s.unmount()
+}
+// 5. Regression: the list right under a code block works as before.
+{
+  const text = '```\n10. exact log ID\n```\n1. 第一步\n2. 第二步'
+  const s = mount({ text })
+  s.caret(after(text, '1. 第一步'))
+  press(s, 'N5 Shift+Enter on the list line right under the closing fence', 'Enter', { shift: true },
+    { draft: '```\n10. exact log ID\n```\n1. 第一步\n2. \n3. 第二步', caret: 35, edits: 2 })
+  s.unmount()
+  const base = '```\ncode\n```\n1. a\n2. b'
+  for (const [label, offset, options, caret] of [
+    ['at the end of the line', 17, {}, 19],
+    ['at the visual start of the line', 12, { atBlockStart: true }, 18],
+  ]) {
+    const t = mount({ text: base })
+    t.caret(offset, options)
+    press(t, `N5 Tab on the first list line under a code block, ${label}`, 'Tab', {},
+      { draft: '```\ncode\n```\n  a. a\n1. b', caret, edits: 2 })
+    t.unmount()
+  }
+  const toggle = mount({ text: '```\ncode\n```\n1. a' })
+  toggle.caret(17)
+  press(toggle, 'N5 ⌘⇧7 on the list line right under the closing fence', '&', { shift: true, meta: true, code: 'Digit7' },
+    { draft: '```\ncode\n```\na', caret: 14, edits: 1 })
+  toggle.unmount()
+}
+// 6. A code block indented into a list item belongs to that item: the list
+//    goes on below it and is numbered as ONE list.
+{
+  const text = '1. 安装：\n   ```\n   npm install\n   ```\n2. 启动\n3. 验证'
+  const s = mount({ text })
+  eq(s.draft(), text, 'N6 a numbered list with a code block inside its first item is left alone')
+  s.caret(after(text, '1. 安装：'))
+  press(s, 'N6 Shift+Enter above the embedded block inserts an item and renumbers the rest of ITS list', 'Enter', { shift: true },
+    { draft: '1. 安装：\n2. \n   ```\n   npm install\n   ```\n3. 启动\n4. 验证', caret: 10, edits: 2 })
+  s.unmount()
+  const p = mount({ text: '' })
+  p.replace(0, 0, text.replace('2. 启动\n3. 验证', '5. 启动\n7. 验证'))
+  eq(p.draft(), text, 'N6 pasting such a list renumbers it as one list and leaves the code alone')
+  p.unmount()
+}
+
+// 7. A selection whose END stops at the very start of the opening fence line
+//    runs into the block: its replacement swallows the line break above it.
+{
+  const text = '1. a\n```\n10. x\n```'
+  for (const form of ['paragraphs', 'single']) {
+    for (const [label, key, mods] of [
+      ['Shift+Enter', 'Enter', { shift: true }], ['Tab', 'Tab', {}], ['Shift+Tab', 'Tab', { shift: true }],
+      ['⌘⇧7', '&', { shift: true, meta: true, code: 'Digit7' }], ['⌘⇧8', '*', { shift: true, meta: true, code: 'Digit8' }],
+    ]) {
+      const s = mount({ text, form })
+      selectRange(s.host, 3, 5)
+      const event = s.key(key, mods)
+      eq([s.draft(), s.edits().length, event.defaultPrevented, event.preventCalls, event.stopCalls], [text, 0, false, 0, 0],
+        `N7 ${label} on a selection ending at the start of the opening fence is not taken over [${form}]`)
+      s.unmount()
+    }
+  }
+  // Control: the same selection shape with a PLAIN list line below is an
+  // ordinary list gesture, exactly as before — the swallowed line break
+  // glues the line below to the new marker, which reads as its content.
+  const s = mount({ text: '1. a\n2. b\n3. c' })
+  selectRange(s.host, 3, 5)
+  press(s, 'N7 (control) the same selection ending at the start of a plain list line is an ordinary list gesture', 'Enter', { shift: true },
+    { draft: '1. \n2. 2. b\n3. c', caret: 7, edits: 1 })
+  s.unmount()
+}
+// 8. A marker that narrows in the renumber ("10. b" → "3. b") lets the block
+//    below join the list: the gesture converges in ONE step, switch or no switch.
+{
+  const start = '1. a\n10. b\n   ```\nx\n   ```\n3. c\n4. d'
+  const want = '1. a\n2. \n3. b\n   ```\nx\n   ```\n4. c\n5. d'
+  const off = mount({ text: start, settings: { autoRenumber: false } })
+  off.caret(4)
+  press(off, 'N8 Shift+Enter where the code block joins the list as its marker narrows (auto-renumber off)', 'Enter', { shift: true },
+    { draft: want, caret: 8, edits: 2 })
+  off.unmount()
+  const on = mount({ text: start })
+  eq(on.draft(), '1. a\n2. b\n   ```\nx\n   ```\n3. c\n4. d', 'N8 (auto-renumber on: the pasted draft converges when it arrives)')
+  on.caret(4)
+  press(on, 'N8 the same gesture with auto-renumber on: no second reaction, the caret stays', 'Enter', { shift: true },
+    { draft: want, caret: 8, edits: 2 })
+  on.unmount()
+}
+// 9. Blocks back to back: a second, unindented block is a top-level one.
+{
+  const p = mount({ text: '' })
+  p.replace(0, 0, '1. a\n   ```\nx\n   ```\n```\ny\n```\n4. b\n5. c')
+  eq(p.draft(), '1. a\n   ```\nx\n   ```\n```\ny\n```\n1. b\n2. c', 'N9 a second code block at the top level, right below the first, ends the list above it')
+  p.unmount()
+  const q = mount({ text: '' })
+  q.replace(0, 0, '1. a\n   ```\nx\n   ```\n   ```\ny\n   ```\n5. b\n7. c')
+  eq(q.draft(), '1. a\n   ```\nx\n   ```\n   ```\ny\n   ```\n2. b\n3. c', 'N9 two blocks indented into the item, back to back, both stay inside it')
+  q.unmount()
+}
+// 10. The content column lies past the marker and EVERY space / tab behind it.
+{
+  const wide = mount({ text: '' })
+  wide.replace(0, 0, '1.    a\n   ```\nx\n   ```\n4. b\n5. c')
+  eq(wide.draft(), '1.    a\n   ```\nx\n   ```\n1. b\n2. c', 'N10 four spaces after the marker: the content sits at column 6, a block indented 3 is a top-level one')
+  wide.unmount()
+  const tab = mount({ text: '' })
+  tab.replace(0, 0, '1. a\n\t```\nx\n\t```\n4. b\n5. c')
+  eq(tab.draft(), '1. a\n\t```\nx\n\t```\n2. b\n3. c', 'N10 a tab-indented block sits at column 4 and belongs to the item')
+  tab.unmount()
+}
+// 11. Not list editing: Home and ⌘⇧B keep their behaviour inside a code block.
+{
+  const at = after(CODE_BLOCK, '10. exact log ID')
+  const home = mount({ text: CODE_BLOCK })
+  home.caret(at)
+  const h = home.key('Home')
+  eq([home.draft(), home.caret(), home.edits().length, h.defaultPrevented],
+    [CODE_BLOCK, CODE_BLOCK.indexOf('10. exact log ID') + 4, 1, true],
+    'N11 Home inside a code block still lands after the "10. " prefix (a content-neutral edit, as on any list line)')
+  home.unmount()
+  const bold = mount({ text: CODE_BLOCK })
+  bold.caret(at)
+  const b = bold.key('b', { shift: true, meta: true })
+  eq([bold.draft(), bold.caret(), bold.edits().length, b.defaultPrevented],
+    [CODE_BLOCK.replace('10. exact log ID', '10. exact log ID**boldText**'), at + '**boldText**'.length, 1, true],
+    'N11 ⌘⇧B inside a code block still inserts the bold template')
+  bold.unmount()
+}
+// 12. A selection that spans a whole code block (both ends outside): the list
+//     lines change, the code stays — switch on or off.
+{
+  const text = '1. a\n   ```\n   code\n   ```\n2. b'
+  for (const switch_ of ['on', 'off']) {
+    for (const [label, key, mods, draft] of [
+      ['⌘⇧7', '&', { shift: true, meta: true, code: 'Digit7' }, 'a\n   ```\n   code\n   ```\nb'],
+      ['⌘⇧8', '*', { shift: true, meta: true, code: 'Digit8' }, '- a\n   ```\n   code\n   ```\n- b'],
+      ['Tab', 'Tab', {}, '  a. a\n   ```\n   code\n   ```\n  a. b'],
+    ]) {
+      const s = mount({ text, settings: { autoRenumber: switch_ === 'on' } })
+      selectRange(s.host, 0, text.length)
+      const event = s.key(key, mods)
+      eq([s.draft(), event.defaultPrevented], [draft, true], `N12 ${label} over a selection spanning the code block changes the list lines only (auto-renumber ${switch_})`)
+      s.unmount()
+    }
+  }
+}
+// 13. Tab / promote move an item's content column, and with it the decision
+//     whether the code block below belongs to the list: one gesture settles.
+{
+  const wide = '1. a\n  - x\n   ```\ny\n   ```\n1. b\n2. c'
+  const narrow = '1. a\n    - x\n   ```\ny\n   ```\n2. b\n3. c'
+  const promote = '1. a\n  b. x\n   ```\ny\n   ```\n1. c\n2. d'
+  for (const switch_ of ['on', 'off']) {
+    const s = mount({ text: wide, settings: { autoRenumber: switch_ === 'on' } })
+    s.caret(after(wide, '  - x'))
+    press(s, `N13 Tab that lets the code block join the list renumbers the tail in the same gesture (auto-renumber ${switch_})`, 'Tab', {},
+      { draft: '1. a\n    + x\n   ```\ny\n   ```\n2. b\n3. c', caret: 12, edits: 2 })
+    s.unmount()
+    const t = mount({ text: narrow, settings: { autoRenumber: switch_ === 'on' } })
+    t.caret(after(narrow, '    - x'))
+    press(t, `N13 Shift+Tab that makes the block leave the list restarts the tail in the same gesture (auto-renumber ${switch_})`, 'Tab', { shift: true },
+      { draft: '1. a\n  * x\n   ```\ny\n   ```\n1. b\n2. c', caret: 10, edits: 2 })
+    t.unmount()
+    const b = mount({ text: promote, settings: { autoRenumber: switch_ === 'on' } })
+    b.caret(after(promote, '  b. '))
+    press(b, `N13 Backspace promotion that lets the block join the list renumbers the tail in the same gesture (auto-renumber ${switch_})`, 'Backspace', {},
+      { draft: '1. a\n2. x\n   ```\ny\n   ```\n3. c\n4. d', caret: 8, edits: 2 })
+    b.unmount()
+  }
+}
+
+// 14. A chain of code blocks. Where a block belongs depends on the FINAL
+//     number of the item above it, so the whole chain has to be settled in
+//     one pass — however long it is, and with auto-renumber on or off alike.
+{
+  const B = '\n   ~~~\nx\n   ~~~\n'
+  const chainText = (cs) => {
+    let text = '1. a\n10. b'
+    for (let n = 0; n < cs; n += 1) text += B + `${11 + n}. c`
+    return text + '\n99. d'
+  }
+  // What the rules demand (worked out in test-pure.cjs): the list runs on
+  // while the number above the block stays below 10, then a new list starts.
+  const chainDraft = (cs, lead) => {
+    const names = lead === 1 ? ['a', 'b'] : ['a', 'new', 'b']
+    for (let n = 0; n < cs; n += 1) names.push('c')
+    names.push('d')
+    const numbers = []
+    let n = 0
+    for (const name of names) {
+      n += 1
+      numbers.push(n)
+      if ((name === 'b' || name === 'c') && n >= 10) n = 0
+    }
+    const draft = lead === 1 ? ['1. a'] : ['1. a', '\n2. ']
+    draft.push(`\n${numbers[lead === 1 ? 1 : 2]}. b`)
+    for (let c = 0; c < cs; c += 1) draft.push(B, `${numbers[lead + 1 + c]}. c`)
+    draft.push(`\n${numbers[lead + 1 + cs]}. d`)
+    return draft.join('')
+  }
+  // One level down the markers are letters, one character wide: the WHOLE chain joins.
+  const C = '\n     ~~~\nx\n     ~~~\n'
+  const letter = (k) => String.fromCharCode(98 + k)
+  let letterText = '1. a\n  10. b'
+  let letterSettled = '1. a\n  a. b'
+  for (let n = 0; n < 24; n += 1) {
+    letterText += C + `  ${11 + n}. c`
+    letterSettled += C + `  ${letter(n)}. c`
+  }
+  letterText += '\n  99. d'
+  letterSettled += '\n  z. d'
+  const letterWant = letterSettled.replace('1. a\n  a. b', '1. a\n2. \n  a. b')
+  // The review's long chains: five-space blocks behind five-digit numbers.
+  // Nothing widens below 1000, so every block joins: 256 of them in one gesture.
+  const F = '\n     ~~~\nx\n     ~~~\n'
+  const longAsWritten = (n, head) => {
+    let text = head
+    for (let i = 0; i < n; i += 1) text += F + `${10001 + i}. c`
+    return text + '\n99999. d'
+  }
+  const longSettled = (n, head, first) => {
+    let text = head
+    for (let i = 0; i < n; i += 1) text += F + `${first + i}. c`
+    return text + `\n${first + n}. d`
+  }
+  for (const [label, text, arrived, want, edits] of [
+    ['4 code blocks', chainText(4), chainDraft(4, 1), chainDraft(4, 2), 2],
+    ['10 code blocks', chainText(10), chainDraft(10, 1), chainDraft(10, 2), 2],
+    ['30 code blocks', chainText(30), chainDraft(30, 1), chainDraft(30, 2), 2],
+    // The new item sits at level 0 and the lettered items below restart under it
+    // with the very letters they had: one edit once the draft has settled, two
+    // while it is still as pasted (the gesture settles the chain itself).
+    ['24 code blocks with letter markers', letterText, letterSettled, letterWant, [2, 1]],
+    // The review's C(256): a round per block would have needed 257.
+    ['256 code blocks', longAsWritten(256, '1. a\n10000. b'), longSettled(256, '1. a\n2. b', 3), longSettled(256, '1. a\n2. \n3. b', 4), 2],
+  ]) {
+    for (const switch_ of ['on', 'off']) {
+      const s = mount({ text, settings: { autoRenumber: switch_ === 'on' } })
+      eq(s.draft(), switch_ === 'on' ? arrived : text, `N14 a chain of ${label} arrives ${switch_ === 'on' ? 'settled' : 'as pasted'} with auto-renumber ${switch_}`)
+      s.caret(4)
+      press(s, `N14 Shift+Enter at the head of a chain of ${label} (auto-renumber ${switch_})`, 'Enter', { shift: true },
+        { draft: want, caret: 8, edits: Array.isArray(edits) ? edits[switch_ === 'on' ? 1 : 0] : edits })
+      s.unmount()
+    }
+  }
+  // The review's C(200): promoting the head of the chain settles it too —
+  // and nothing is re-read per block, so it is as quick as a short one.
+  {
+    const text = longAsWritten(200, '  10000. b')
+    const want = longSettled(200, '1. b', 2)
+    const off = mount({ text, settings: { autoRenumber: false } })
+    off.caret(9)
+    press(off, 'N14 Backspace promotes the head of a 200-block chain and settles it in the gesture (auto-renumber off)', 'Backspace', {},
+      { draft: want, caret: 3, edits: 2 })
+    off.unmount()
+    const on = mount({ text })
+    // Two spaces in is level 2, whose marker is a letter.
+    eq(on.draft(), longSettled(200, '  a. b', 1), 'N14 (auto-renumber on: the 200-block chain settles on arrival, under the item)')
+    on.caret(after(on.draft(), '  a. '))
+    press(on, 'N14 the same Backspace with auto-renumber on: the chain stays joined and shifts by one', 'Backspace', {},
+      { draft: want, caret: 3, edits: 2 })
+    on.unmount()
+  }
+}
+// 15. The normalized marker moves the content column too: a Tab / promotion
+//     whose marker narrows ("  10. b" → "1. b") lets the block join — the tail
+//     follows in the same gesture, switch or no switch, caret unmoved.
+{
+  const text = '  10. b\n   ~~~\nx\n   ~~~\n3. c\n4. d'
+  // With auto-renumber on, the tail had settled on arrival as a list of its own.
+  const arrived = '  10. b\n   ~~~\nx\n   ~~~\n1. c\n2. d'
+  const want = '1. b\n   ~~~\nx\n   ~~~\n2. c\n3. d'
+  for (const switch_ of ['on', 'off']) {
+    for (const [label, key, mods] of [['Shift+Tab', 'Tab', { shift: true }], ['Backspace', 'Backspace', {}]]) {
+      const s = mount({ text, settings: { autoRenumber: switch_ === 'on' } })
+      eq(s.draft(), switch_ === 'on' ? arrived : text, `N15 the draft arrives ${switch_ === 'on' ? 'with its tail settled as a list of its own' : 'as pasted'} (${label}, auto-renumber ${switch_})`)
+      s.caret(6)
+      press(s, `N15 ${label} on "  10. b", whose normalized marker lets the block join (auto-renumber ${switch_})`, key, mods,
+        { draft: want, caret: 3, edits: 2 })
+      s.unmount()
+    }
+  }
+}
+// 16. Only an item owns the code block below it: a selection ending on a
+//     plain line does not drag the list under the block into the gesture.
+{
+  const text = '1. a\nplain\n~~~\nx\n~~~\n7. b\n8. c'
+  const off = mount({ text, settings: { autoRenumber: false } })
+  selectRange(off.host, 0, 10)
+  const event = off.key('Tab')
+  eq([off.draft(), off.caret(), event.defaultPrevented, off.edits().length], ['  a. a\nplain\n~~~\nx\n~~~\n7. b\n8. c', 7, true, 1],
+    'N16 Tab on a selection ending on a plain line indents the selected item only — the list below the code block keeps "7. b / 8. c" (auto-renumber off)')
+  off.unmount()
+  const on = mount({ text })
+  eq(on.draft(), '1. a\nplain\n~~~\nx\n~~~\n1. b\n2. c', 'N16 (auto-renumber on: the list below the block had settled on arrival, on its own)')
+  const before = on.edits().length
+  selectRange(on.host, 0, 10)
+  on.key('Tab')
+  eq([on.draft(), on.caret(), on.edits().length - before], ['  a. a\nplain\n~~~\nx\n~~~\n1. b\n2. c', 7, 1],
+    'N16 ...and the same Tab costs exactly one edit, for the selected item (auto-renumber on)')
+  on.unmount()
+}
+// 17. Only spaces and tabs may follow a closing fence.
+{
+  const text = '~~~\ncode\n~~~\u00a0\n10. exact log ID\n20. exact log ID'
+  const s = mount({ text: '' })
+  s.replace(0, 0, text)
+  eq([s.draft(), s.edits().length], [text, 0], 'N17 a closing fence followed by an NBSP does not close the block: it runs to the end, the "10." / "20." below stay')
+  s.unmount()
+}
+
+// 18. The column a code block is judged by is the one the WRITE RULE leaves:
+//     a tab behind a marker is one space once the marker is rewritten.
+//     Three gestures on each of the review's two drafts, switch on or off.
+{
+  const A = '1. a\n2.\tb\n   ~~~\nx\n   ~~~\n1. c\n2. d'
+  const B = '  a.\tb\n   ~~~\nx\n   ~~~\n1. c\n2. d'
+  for (const switch_ of ['on', 'off']) {
+    for (const [label, text, key, mods, caret, want, at, edits] of [
+      ['Shift+Enter behind "1. a"', A, 'Enter', { shift: true }, 4, '1. a\n2. \n3. b\n   ~~~\nx\n   ~~~\n4. c\n5. d', 8, 2],
+      ['Backspace on the marker of "1. a"', A, 'Backspace', {}, 3, 'a\n1. b\n   ~~~\nx\n   ~~~\n2. c\n3. d', 0, 2],
+      ['Tab on "1. a"', A, 'Tab', {}, 4, '  a. a\n1. b\n   ~~~\nx\n   ~~~\n2. c\n3. d', 6, 2],
+      ['Shift+Enter right behind "  a."', B, 'Enter', { shift: true }, 5, '  a.\t\n  b. b\n   ~~~\nx\n   ~~~\n1. c\n2. d', 11, 1],
+      ['Backspace on "  a.\tb" (promotion)', B, 'Backspace', {}, 5, '1. b\n   ~~~\nx\n   ~~~\n2. c\n3. d', 3, 2],
+      ['Shift+Tab on "  a.\tb"', B, 'Tab', { shift: true }, 5, '1. b\n   ~~~\nx\n   ~~~\n2. c\n3. d', 3, 2],
+    ]) {
+      const s = mount({ text, settings: { autoRenumber: switch_ === 'on' } })
+      eq([s.draft(), s.edits().length], [text, 0], `N18 ${label === 'Shift+Enter behind "1. a"' ? 'draft A' : 'draft B'} arrives settled, whatever the switch (${switch_})`)
+      s.caret(caret)
+      press(s, `N18 ${label}: the tail follows in the same gesture, the caret stays (auto-renumber ${switch_})`, key, mods, { draft: want, caret: at, edits })
+      s.unmount()
+    }
+  }
+}
+// 19. The 27th letter ordinal is written whole: the parser does not know
+//     "aa.", so a plan must measure a rewritten marker, not parse it.
+{
+  const text = '  a. x\n     ~~~\nx\n     ~~~\n' + Array.from({ length: 25 }, (_, i) => `  ${String.fromCharCode(98 + i)}. x`).join('\n')
+  // Every item moves up one letter behind the new one; the last reaches "aa.".
+  const want = '  a. x\n  b. \n     ~~~\nx\n     ~~~\n' + Array.from({ length: 24 }, (_, i) => `  ${String.fromCharCode(99 + i)}. x`).join('\n') + '\n  aa. x'
+  for (const switch_ of ['on', 'off']) {
+    const s = mount({ text, settings: { autoRenumber: switch_ === 'on' } })
+    eq(s.edits().length, 0, `N19 the generator is settled on arrival (auto-renumber ${switch_})`)
+    s.caret(6)
+    press(s, `N19 Shift+Enter behind "  a. x" numbers the list to its 27th item — "  aa. x", never "  x" (auto-renumber ${switch_})`, 'Enter', { shift: true },
+      { draft: want, caret: 12, edits: 2 })
+    eq(s.draft().split('\n').slice(-2), ['  z. x', '  aa. x'], `N19 the last two lines, letter for letter (auto-renumber ${switch_})`)
+    s.unmount()
+  }
+}
+
+// 20. A selection Tab whose plan ends on the 27th letter: the marker is
+//     measured, not parsed — it stays "  aa. x", never "  x".
+{
+  // "a." … "z.", then "aa.", "ab." … — the renderer's letters past 26
+  const letter = (n) => (n < 26 ? String.fromCharCode(97 + n) : 'a' + String.fromCharCode(97 + n - 26))
+  const text = '1. x\n     ~~~\nx\n     ~~~\n' + Array.from({ length: 26 }, (_, i) => `${i + 2}. x`).join('\n')
+  // The block's 26 items move up one letter behind the demoted first one; the last reaches "aa.".
+  const want = '  a. x\n     ~~~\nx\n     ~~~\n' + Array.from({ length: 26 }, (_, i) => `  ${letter(i + 1)}. x`).join('\n')
+  for (const switch_ of ['on', 'off']) {
+    const s = mount({ text, settings: { autoRenumber: switch_ === 'on' } })
+    eq([s.draft(), s.edits().length], [text, 0], `N21 the draft arrives settled, whatever the switch (${switch_})`)
+    selectRange(s.host, 0, text.length)
+    s.key('Tab')
+    eq([s.draft(), s.caret(), s.edits().length], [want, 208, 1], `N21 select all, Tab: the list demotes to letters and ends in "  aa. x", the caret after that marker (auto-renumber ${switch_})`)
+    eq(s.draft().split('\n').slice(-2), ['  z. x', '  aa. x'], `N21 the last two lines, letter for letter (auto-renumber ${switch_})`)
+    s.unmount()
+  }
+}
+// 21. Pasted right before a code block's last line: the pasted text ends in
+//     "  9. ", that "x" completes it, the list runs to 28 letters, and the
+//     caret rests on the "aa." in the MIDDLE of the renumbered range.
+{
+  // "a." … "z.", then "aa.", "ab." … — the renderer's letters past 26
+  const letter = (n) => (n < 26 ? String.fromCharCode(97 + n) : 'a' + String.fromCharCode(97 + n - 26))
+  const items = (n) => Array.from({ length: n }, (_, i) => `  ${letter(i)}. x`).join('\n')
+  const s = mount({ text: '~~~\nx\n~~~\nx\n  z. y' })
+  s.caret(10)
+  s.replace(10, 10, '  9. x\n'.repeat(26) + '  9. ')
+  eq([s.draft(), s.caret()], ['~~~\nx\n~~~\n' + items(27) + '\n  ab. y', 198], 'N20 the pasted items settle to a. … z., aa. and the line below to "ab." — the caret right after "  aa. ", not before it')
+  s.unmount()
+}
+
+// --- P (v1.4.3). A key another handler already took over -------------------
+// preventDefault means "this key is mine": the plugin neither edits nor
+// calls preventDefault / stopPropagation again.
+for (const [label, text, form, caret] of [
+  ['a standalone paragraph', '1. a', 'paragraphs', 4],
+  ['one paragraph, the list line behind a soft line break', 'x\n1. a', 'single', 7],
+]) {
+  const s = mount({ text, form })
+  s.caret(caret)
+  const event = s.key('Enter', { shift: true, prevented: true })
+  eq([s.draft(), s.edits().length, event.preventCalls, event.stopCalls], [text, 0, 0, 0], `P1 an already-prevented Shift+Enter on "1. a" (${label}) is left alone`)
+  s.unmount()
+}
+{
+  for (const caret of [4, 8]) {
+    const s = mount({ text: '1. a\n2. b' })
+    s.caret(caret)
+    const event = s.key('Enter', { shift: true, prevented: true })
+    eq([s.draft(), s.edits().length, event.preventCalls, event.stopCalls], ['1. a\n2. b', 0, 0, 0], `P2 an already-prevented Shift+Enter in "1. a\\n2. b" (caret ${caret}) is left alone`)
+    s.unmount()
+  }
+}
+{
+  // Every key onKey handles: each one IS taken over when the event is clean
+  // (the control run), and does nothing when it arrives prevented. The draft
+  // is converged to begin with, so no mount-time reaction adds an edit.
+  const DRAFT = '1. ab\n  a. x'
+  const GESTURES = [
+    ['Shift+Enter', 'Enter', { shift: true }, 5],
+    ['Backspace', 'Backspace', {}, 11],
+    ['Tab', 'Tab', {}, 11],
+    ['Shift+Tab', 'Tab', { shift: true }, 11],
+    ['⌘⇧7', '&', { shift: true, meta: true, code: 'Digit7' }, 12],
+    ['⌘⇧8', '*', { shift: true, meta: true, code: 'Digit8' }, 12],
+    ['⌘⇧B', 'b', { shift: true, meta: true }, 12],
+    ['←', 'ArrowLeft', {}, 11],
+    ['→', 'ArrowRight', {}, 6],
+    ['Home', 'Home', {}, 12],
+    ['⌘←', 'ArrowLeft', { meta: true }, 12],
+  ]
+  let taken = 0
+  for (const [label, key, mods, caret] of GESTURES) {
+    const control = mount({ text: DRAFT })
+    control.caret(caret)
+    if (control.key(key, mods).defaultPrevented === true) taken += 1
+    control.unmount()
+    const s = mount({ text: DRAFT })
+    s.caret(caret)
+    const event = s.key(key, { ...mods, prevented: true })
+    eq([s.draft(), s.edits().length, event.preventCalls, event.stopCalls, s.caret()], [DRAFT, 0, 0, 0, caret], `P3 an already-prevented ${label} is left alone`)
+    s.unmount()
+  }
+  eq(taken, GESTURES.length, 'P3 (control: every one of these keys is taken over when the event is not prevented)')
+}
+{
+  // A capture listener registered BEFORE the plugin's claims Shift+Enter
+  // first; a probe registered between the two records what the plugin gets.
+  let probe = null
+  const earlier = (e) => { if (e.key === 'Enter') e.preventDefault() }
+  const spy = (e) => { if (e.key === 'Enter') probe = e.defaultPrevented }
+  document.addEventListener('keydown', earlier, true)
+  document.addEventListener('keydown', spy, true)
+  const s = mount({ text: '1. a' })
+  s.caret(4)
+  const event = s.key('Enter', { shift: true })
+  document.removeEventListener('keydown', earlier, true)
+  document.removeEventListener('keydown', spy, true)
+  eq(probe, true, 'P4 the event reaches the plugin already prevented (an earlier capture listener called preventDefault)')
+  eq([s.draft(), s.edits().length, event.preventCalls, event.stopCalls], ['1. a', 0, 1, 0], 'P4 the plugin stays out: no edit, no second preventDefault, no stopPropagation')
   s.unmount()
 }
 
